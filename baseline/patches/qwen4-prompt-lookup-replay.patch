@@ -1,0 +1,22 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index 9ea6b51..6393de8 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1390,6 +1390,17 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+         cparams.n_samplers = pimpl->samplers_seq_config.size();
+     }
+ 
++    const uint32_t lookup_depth = params.speculative.ngram_simple.size_m;
++    if (cparams.n_rs_seq == 0 && cparams.n_seq_max == 1 &&
++            lookup_depth < std::min(cparams.n_batch, cparams.n_ubatch) &&
++            std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) !=
++                params.speculative.types.end()) {
++        char arch[32];
++        if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 && std::strcmp(arch, "qwen4exp") == 0) {
++            cparams.n_rs_seq = lookup_depth;
++        }
++    }
++
+     llama_context * lctx = llama_init_from_model(model, cparams);
+     if (lctx == NULL) {
+         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());

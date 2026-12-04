@@ -1,0 +1,310 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fbac41f..1e9db22 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3385,6 +3385,88 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 stream_ctx.concurrent_events.clear();
+             }
+ 
++            // Fuse GET_ROWS(q8_0 pooled cache, pool_cells) -> RESHAPE -> LIGHTNING_INDEXER
++            // so the sm_86 indexer reads Q8_0 pooled keys directly once across all n_batch queries.
++            std::unordered_map<const ggml_tensor *, bool> skip_q8_indexer_get_rows;
++            std::unordered_map<const ggml_tensor *, const ggml_tensor *> fused_q8_indexers;
++            if (!ggml_cuda_fusion_disabled()) {
++                auto root_tensor = [](const ggml_tensor * t) {
++                    while (t && t->view_src) {
++                        t = t->view_src;
++                    }
++                    return t;
++                };
++                std::unordered_map<const ggml_tensor *, int> ref_count;
++                std::unordered_map<const ggml_tensor *, int> node_pos;
++                ref_count.reserve(cgraph->n_nodes * 2);
++                node_pos.reserve(cgraph->n_nodes);
++                for (int k = 0; k < cgraph->n_nodes; ++k) {
++                    const ggml_tensor * t = cgraph->nodes[k];
++                    node_pos[t] = k;
++                    bool view_in_src = false;
++                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                        if (t->src[s]) {
++                            ref_count[t->src[s]]++;
++                            if (t->src[s] == t->view_src) {
++                                view_in_src = true;
++                            }
++                        }
++                    }
++                    if (t->view_src && !view_in_src) {
++                        ref_count[t->view_src]++;
++                    }
++                }
++                for (int k = 0; k < cgraph->n_nodes; ++k) {
++                    const ggml_tensor * L = cgraph->nodes[k];
++                    if (L->op != GGML_OP_LIGHTNING_INDEXER || (L->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++                        continue;
++                    }
++                    const ggml_tensor * R = L->src[1];
++                    if (!R || R->op != GGML_OP_RESHAPE || R->view_offs != 0 || !R->view_src) {
++                        continue;
++                    }
++                    const ggml_tensor * G = R->view_src;
++                    if (G->op != GGML_OP_GET_ROWS || (G->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
++                        continue;
++                    }
++                    if (ref_count[R] != 1 || ref_count[G] != 1) {
++                        continue;
++                    }
++                    auto it_g = node_pos.find(G);
++                    if (it_g == node_pos.end() || it_g->second >= k) {
++                        continue;
++                    }
++                    if (!ggml_cuda_lightning_indexer_q8_indexed_supported(L, G->src[0], G->src[1])) {
++                        continue;
++                    }
++                    const ggml_tensor * k_root = root_tensor(G->src[0]);
++                    const ggml_tensor * c_root = root_tensor(G->src[1]);
++                    bool aliased = false;
++                    for (int j = it_g->second + 1; j < k; ++j) {
++                        const ggml_tensor * mid = cgraph->nodes[j];
++                        if (root_tensor(mid) == k_root || root_tensor(mid) == c_root) {
++                            aliased = true;
++                            break;
++                        }
++                        if (mid->op == GGML_OP_SET_ROWS || mid->op == GGML_OP_CPY) {
++                            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                                if (mid->src[s] && (root_tensor(mid->src[s]) == k_root || root_tensor(mid->src[s]) == c_root)) {
++                                    aliased = true;
++                                    break;
++                                }
++                            }
++                            if (aliased) {
++                                break;
++                            }
++                        }
++                    }
++                    if (!aliased) {
++                        skip_q8_indexer_get_rows[G] = true;
++                        fused_q8_indexers[L] = G;
++                    }
++                }
++            }
++
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+ #ifdef USE_CUDA_GRAPH
+@@ -3465,7 +3547,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
+-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                if (!skip_q8_indexer_get_rows.empty() && skip_q8_indexer_get_rows.count(node)) {
++                    if (!is_concurrent_event_active) {
++                        try_launch_concurrent_event(node);
++                    }
++                    continue;
++                }
++
++                bool ok = true;
++                if (auto it = fused_q8_indexers.find(node); it != fused_q8_indexers.end()) {
++                    ggml_cuda_lightning_indexer_q8_indexed(*cuda_ctx, node, it->second->src[0], it->second->src[1]);
++                } else {
++                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                }
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index b5a5b14..d7f50ed 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -754,3 +754,179 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst)
+             return false;
+     }
+ }
++
++// Standalone sm_86 fused Q8_0 indexed pooled-key lightning indexer:
++// Reads each Q8_0 pooled key directly from K_cache[pool_cells[i_kv]] ONCE and scores all
++// n_batch (1..MAX_BATCH) queries across N_HEAD=4 heads, N_EMBD=128 without materializing FP32 keys.
++template <int WARPS_PER_BLOCK, int K_VECS_PER_WARP, int MAX_BATCH>
++static __global__ void lightning_indexer_q8_indexed_kernel(
++        const float   * __restrict__ Q,
++        const char    * __restrict__ K_cache,
++        const int32_t * __restrict__ pool_cells,
++        const float   * __restrict__ W,
++        const half    * __restrict__ M,
++        float         * __restrict__ dst,
++        int64_t n_batch, int64_t n_kv,
++        size_t nb1,
++        size_t nbq1, size_t nbq2,
++        size_t nbk1,
++        size_t nbw1,
++        size_t nbm1) {
++    constexpr int N_HEAD = 4;
++    constexpr int N_EMBD = 128;
++    constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP;
++    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
++
++    const int i_warp = threadIdx.y;
++    const int i_lane = threadIdx.x;
++    const int tid    = i_warp * WARP_SIZE + i_lane;
++
++    const int start_kv_block = blockIdx.x * K_VECS_PER_BLOCK;
++    const int start_kv       = start_kv_block + i_warp * K_VECS_PER_WARP;
++
++    __shared__ float  w_shared[MAX_BATCH][N_HEAD];
++    __shared__ float4 q_shared[MAX_BATCH][N_HEAD][N_EMBD / 4];
++    __shared__ float  dst_shared[K_VECS_PER_BLOCK];
++
++    // Stage all n_batch * N_HEAD weights and queries once per block
++    const int total_w = int(n_batch) * N_HEAD;
++    for (int idx = tid; idx < total_w; idx += THREADS_PER_BLOCK) {
++        const int b = idx / N_HEAD;
++        const int h = idx % N_HEAD;
++        const float * w_base = (const float *) ((const char *) W + b * nbw1);
++        w_shared[b][h] = w_base[h];
++    }
++
++    const int total_q = int(n_batch) * N_HEAD * (N_EMBD / 4);
++    for (int idx = tid; idx < total_q; idx += THREADS_PER_BLOCK) {
++        const int i_embd = idx % (N_EMBD / 4);
++        const int rem    = idx / (N_EMBD / 4);
++        const int h      = rem % N_HEAD;
++        const int b      = rem / N_HEAD;
++        const char * q_ptr = (const char *) Q + b * nbq2 + h * nbq1;
++        q_shared[b][h][i_embd] = *((const float4 *) q_ptr + i_embd);
++    }
++
++    // Load and dequantize Q8_0 pooled keys ONCE into registers for all n_batch queries
++    float4 k_reg[K_VECS_PER_WARP];
++#pragma unroll
++    for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++        const int i_kv = start_kv + k;
++        if (i_kv < n_kv) {
++            const int32_t cell = pool_cells[i_kv];
++            const void * k_ptr = (const void *) (K_cache + int64_t(cell) * nbk1);
++            dequantize_V_q8_0<float, 4>(k_ptr, &k_reg[k], i_lane * 4);
++        } else {
++            k_reg[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        }
++    }
++
++    __syncthreads();
++
++    for (int b = 0; b < int(n_batch); ++b) {
++        float score_k[K_VECS_PER_WARP] = { 0.0f };
++
++#pragma unroll
++        for (int h = 0; h < N_HEAD; ++h) {
++            const float  w_val = w_shared[b][h];
++            const float4 q_vec = q_shared[b][h][i_lane];
++
++            float qk[K_VECS_PER_WARP] = { 0.0f };
++#pragma unroll
++            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++                ggml_cuda_mad(qk[k], q_vec.x, k_reg[k].x);
++                ggml_cuda_mad(qk[k], q_vec.y, k_reg[k].y);
++                ggml_cuda_mad(qk[k], q_vec.z, k_reg[k].z);
++                ggml_cuda_mad(qk[k], q_vec.w, k_reg[k].w);
++            }
++
++#pragma unroll
++            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++                float sum = warp_reduce_sum<WARP_SIZE, true>(qk[k]);
++                if (i_lane == 0) {
++                    sum = sum > 0.0f ? sum : 0.0f;
++                    score_k[k] += sum * w_val;
++                }
++            }
++        }
++
++        if (i_lane == 0) {
++#pragma unroll
++            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++                dst_shared[i_warp * K_VECS_PER_WARP + k] = score_k[k];
++            }
++        }
++
++        __syncthreads();
++
++        if (tid < K_VECS_PER_BLOCK) {
++            const int i_kv = start_kv_block + tid;
++            if (i_kv < n_kv) {
++                const half * m_base   = (const half *) ((const char *) M + b * nbm1);
++                float      * dst_base = (float *)      ((char *) dst + b * nb1);
++                dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
++            }
++        }
++
++        if (b + 1 < int(n_batch)) {
++            __syncthreads();
++        }
++    }
++}
++
++bool ggml_cuda_lightning_indexer_q8_indexed_supported(
++        const ggml_tensor * dst, const ggml_tensor * k_cache, const ggml_tensor * pool_cells) {
++    if (!dst || !k_cache || !pool_cells) {
++        return false;
++    }
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * w = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++    if (!q || !k || !w || !m) {
++        return false;
++    }
++    return dst->type == GGML_TYPE_F32 &&
++           q->type == GGML_TYPE_F32 &&
++           w->type == GGML_TYPE_F32 &&
++           m->type == GGML_TYPE_F16 &&
++           k_cache->type == GGML_TYPE_Q8_0 &&
++           pool_cells->type == GGML_TYPE_I32 &&
++           q->ne[0] == 128 && q->ne[1] == 4 &&
++           q->ne[2] >= 1 && q->ne[2] <= 8 && q->ne[3] == 1 &&
++           k_cache->ne[0] == 128 && k_cache->ne[2] == 1 && k_cache->ne[3] == 1 &&
++           pool_cells->ne[0] == k->ne[2] &&
++           pool_cells->ne[1] == 1 && pool_cells->ne[2] == 1 && pool_cells->ne[3] == 1 &&
++           ggml_is_contiguous(pool_cells) &&
++           q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0;
++}
++
++void ggml_cuda_lightning_indexer_q8_indexed(
++        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * k_cache, const ggml_tensor * pool_cells) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * w = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++
++    const int64_t n_batch = q->ne[2];
++    const int64_t n_kv    = pool_cells->ne[0];
++
++    constexpr int WARPS_PER_BLOCK  = 8;
++    constexpr int K_VECS_PER_WARP  = 4;
++    constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP;
++
++    const dim3 block(32, WARPS_PER_BLOCK);
++    const dim3 grid((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK, 1, 1);
++
++    if (n_batch <= 4) {
++        lightning_indexer_q8_indexed_kernel<WARPS_PER_BLOCK, K_VECS_PER_WARP, 4><<<grid, block, 0, ctx.stream()>>>(
++            (const float *) q->data, (const char *) k_cache->data, (const int32_t *) pool_cells->data,
++            (const float *) w->data, (const half *) m->data, (float *) dst->data,
++            n_batch, n_kv, dst->nb[1], q->nb[1], q->nb[2], k_cache->nb[1], w->nb[1], m->nb[1]);
++    } else {
++        lightning_indexer_q8_indexed_kernel<WARPS_PER_BLOCK, K_VECS_PER_WARP, 8><<<grid, block, 0, ctx.stream()>>>(
++            (const float *) q->data, (const char *) k_cache->data, (const int32_t *) pool_cells->data,
++            (const float *) w->data, (const half *) m->data, (float *) dst->data,
++            n_batch, n_kv, dst->nb[1], q->nb[1], q->nb[2], k_cache->nb[1], w->nb[1], m->nb[1]);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cuh b/ggml/src/ggml-cuda/lightning-indexer.cuh
+index f2fc951..07d18b6 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cuh
++++ b/ggml/src/ggml-cuda/lightning-indexer.cuh
+@@ -2,3 +2,7 @@
+ 
+ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst);
++bool ggml_cuda_lightning_indexer_q8_indexed_supported(
++        const ggml_tensor * dst, const ggml_tensor * k_cache, const ggml_tensor * pool_cells);
++void ggml_cuda_lightning_indexer_q8_indexed(
++        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * k_cache, const ggml_tensor * pool_cells);

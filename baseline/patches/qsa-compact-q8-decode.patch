@@ -1,0 +1,92 @@
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f19ed62..780de6d 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -919,6 +919,75 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+     return f16_extra.end - (uintptr_t) dst->data;
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++static __global__ void flash_attn_gather_mask(
++        const half * mask, const int32_t * rows, half * compact_mask, int n_rows) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n_rows) {
++        const int row = rows[i];
++        compact_mask[i] = row < 0 ? __float2half(-INFINITY) : mask[row];
++    }
++}
++
++static bool flash_attn_q8_sparse_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    const int max_selected = ggml_get_op_params_i32(dst, 4);
++
++    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_AMPERE_GA10X ||
++        q->ne[0] != 256 || q->ne[1] != 1 || q->ne[3] != 1 ||
++        k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 ||
++        !mask || mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) ||
++        mask->ne[0] != k->ne[1] || ggml_nrows(mask) != 1 ||
++        dst->src[5] || dst->src[6] || dst->src[7] || max_selected <= 0 ||
++        int64_t(max_selected) * 4 >= k->ne[1] ||
++        !ggml_cuda_get_fattn_vec_case(q->ne[0], k->type, v->type)) {
++        return false;
++    }
++
++    float logit_softcap;
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    if (logit_softcap != 0.0f) {
++        return false;
++    }
++
++    // The existing compactor keeps cache order and writes -1 for unused rows.
++    // The vector kernel consumes one stride-aligned list per query stream.
++    const int n_rows = GGML_PAD(max_selected, FATTN_KQ_STRIDE);
++    ggml_cuda_pool_alloc<int32_t> rows(ctx.pool(), n_rows + 1);
++    ggml_cuda_pool_alloc<half> mask_values(ctx.pool(), n_rows);
++    const cudaStream_t stream = ctx.stream();
++    ggml_cuda_flash_attn_ext_compact_mask(mask, rows.ptr, rows.ptr + n_rows, 1, 1, n_rows, stream);
++    constexpr int block_size = 256;
++    flash_attn_gather_mask<<<(n_rows + block_size - 1) / block_size, block_size, 0, stream>>>(
++        (const half *) mask->data, rows.ptr, mask_values.ptr, n_rows);
++    CUDA_CHECK(cudaGetLastError());
++
++    ggml_tensor row_tensor = {};
++    row_tensor.type = GGML_TYPE_I32;
++    row_tensor.ne[0] = n_rows;
++    row_tensor.nb[0] = sizeof(int32_t);
++    row_tensor.data = rows.ptr;
++
++    ggml_tensor compact_mask = *mask;
++    compact_mask.ne[0] = n_rows;
++    compact_mask.data = mask_values.ptr;
++    for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
++        row_tensor.ne[dim] = 1;
++        row_tensor.nb[dim] = n_rows * sizeof(int32_t);
++        compact_mask.nb[dim] = n_rows * sizeof(half);
++    }
++
++    ggml_tensor compact_dst = *dst;
++    compact_dst.src[3] = &compact_mask;
++    compact_dst.src[5] = &row_tensor;
++    ggml_cuda_flash_attn_ext_vec(ctx, &compact_dst);
++    return true;
++}
++#endif
++
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+@@ -928,6 +997,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             ggml_cuda_flash_attn_ext_tile(ctx, dst);
+             break;
+         case BEST_FATTN_KERNEL_VEC:
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++            if (flash_attn_q8_sparse_decode(ctx, dst)) {
++                break;
++            }
++#endif
+             ggml_cuda_flash_attn_ext_vec(ctx, dst);
+             break;
+         case BEST_FATTN_KERNEL_MMA_F16:
